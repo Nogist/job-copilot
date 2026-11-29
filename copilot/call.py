@@ -10,6 +10,8 @@ from pathlib import Path
 
 from . import mcp_server
 
+import utils.transport
+import utils.session
 TOOLS = {name: getattr(mcp_server, name) for name in (
     "get_run_context", "start_run", "report_progress", "finish_run", "add_jobs", "list_jobs", "get_job", "score_job",
     "get_tailor_queue", "prepare_job_folder", "render_cover_letter_pdf", "save_tailoring",

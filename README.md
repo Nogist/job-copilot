@@ -17,7 +17,7 @@ Everything runs on your own computer. Your CVs and answers never go into this co
 
 | | What | Cost |
 |---|---|---|
-| 💻 | A Mac (macOS 13 or newer) with about 5 GB free | |
+| 💻 | A Mac (macOS 13 or newer) or a Windows 10/11 PC, with about 5 GB free | |
 | 🐳 | **Docker Desktop**: runs the dashboard and Resume Matcher | Free for personal use |
 | 🤖 | A **Claude** Pro or Max plan, the **Claude desktop app** and **Claude Code** | Your Claude plan |
 | 🕷️ | An **Apify** account: searches LinkedIn and the job boards | Free plan, then about $3–8 a month |
@@ -27,7 +27,9 @@ Plan about **30 minutes** for the first setup. You only do it once per computer.
 
 ---
 
-## Setup, step by step
+## Setup on a Mac, step by step
+
+*On Windows? Skip to [Setup on Windows](#setup-on-windows-step-by-step).*
 
 > **Terminal** is an app on every Mac. Open it with ⌘ Space, type `Terminal`, press Enter.
 > When this guide shows a grey box, copy it, paste it into Terminal and press Enter.
@@ -114,9 +116,88 @@ applications in **Review**.
 
 ---
 
+## Setup on Windows, step by step
+
+> **PowerShell** is built into Windows. Open it from the Start menu: type `PowerShell`, press Enter.
+> When this guide shows a grey box, copy it, paste it into PowerShell (right-click pastes) and press Enter.
+
+### Step 1: Install Docker Desktop
+
+1. Download it from <https://www.docker.com/products/docker-desktop/> and run the installer. Keep **Use WSL 2** ticked.
+2. Restart Windows if it asks.
+3. Open Docker Desktop from the Start menu and accept the terms. Wait until it says **Engine running**.
+
+### Step 2: Install Git and get the code
+
+1. Install **Git for Windows** from <https://git-scm.com/download/win>. The default options are fine. (Claude Code needs it too.)
+2. Close PowerShell, open a new one, and download Job Copilot into your Documents folder:
+
+   ```powershell
+   cd $HOME\Documents; git clone https://github.com/danntata/job-copilot.git
+   ```
+
+### Step 3: Choose where your data lives
+
+```powershell
+cd $HOME\Documents\job-copilot; powershell -ExecutionPolicy Bypass -File .\jc.ps1 setup
+```
+
+Press Enter to use `Documents\Job-Copilot-Data`, or type another folder.
+
+### Step 4: Install Python and Claude
+
+1. Install **Python** from <https://www.python.org/downloads/>. On the first installer screen, tick
+   **Add python.exe to PATH**. (The Run now button and restoring backups use it.)
+2. Install the **Claude desktop app** from <https://claude.ai/download> and sign in.
+3. Install **Claude Code**:
+
+   ```powershell
+   irm https://claude.ai/install.ps1 | iex
+   ```
+
+4. Close PowerShell, open a new one, then sign in to Claude Code once. Type `claude`, follow the sign-in, then type `/exit`:
+
+   ```powershell
+   claude
+   ```
+
+### Step 5: Connect Apify and Firecrawl to Claude
+
+Same as on a Mac: create free accounts at <https://apify.com> and <https://firecrawl.dev>, then in the
+Claude app open **Settings → Connectors** and **Connect** both.
+
+### Step 6: Start Job Copilot
+
+In File Explorer, open `Documents\job-copilot` and **double-click `Start Job Copilot.bat`**.
+
+> If Windows shows *Windows protected your PC*, choose **More info → Run anyway**.
+> The first start downloads about 2 GB and takes a few minutes.
+
+### Step 7: Connect Claude to Job Copilot
+
+```powershell
+cd $HOME\Documents\job-copilot; powershell -ExecutionPolicy Bypass -File .\jc.ps1 connect-claude
+```
+
+Then quit the Claude app completely (right-click its icon by the clock, **Quit**) and open it again.
+
+### Steps 8 and 9
+
+Exactly as on a Mac: fill in **Get started**, then press **Run now**.
+
+### Windows commands
+
+Everywhere this guide says `./jc something`, on Windows run this in the `job-copilot` folder instead:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\jc.ps1 something
+```
+
+---
+
 ## Everyday use
 
-1. Double-click **Start Job Copilot**.
+1. Double-click **Start Job Copilot** (`Start Job Copilot.bat` on Windows).
 2. If the bar says *It's been a while: run now?*, press **Run now**.
 3. Open **Review**. For each application, read the tailored CV, cover letter and answers, then
    **Approve for prefill**, or write **Notes to Claude** and **Re-tailor**.
@@ -124,7 +205,7 @@ applications in **Review**.
    *"Prefill my approved Job Copilot applications in Chrome."* Claude opens each employer's form,
    fills it in and stops. Check it and **press submit yourself**, then click **I submitted it**.
 5. Use **Tracker** to follow up. Cards turn amber when a follow-up is due.
-6. When you're done, double-click **Stop Job Copilot**.
+6. When you're done, double-click **Stop Job Copilot** (`.bat` on Windows).
 
 **Automatic runs:** in Settings → Runs, tick *Also run automatically* and choose times. They only
 happen while the computer is on and Job Copilot is started.
@@ -158,14 +239,14 @@ cd ~/Documents/job-copilot && ./jc update
 
 | What you see | What to do |
 |---|---|
-| "Docker isn't installed" or "Docker didn't start" | Open Docker Desktop from Applications, wait for the whale icon to settle, try again. |
+| "Docker isn't installed" or "Docker didn't start" | Open Docker Desktop (Applications on a Mac, Start menu on Windows), wait until it's running, try again. |
 | The dashboard page won't load | Double-click **Start Job Copilot** again. Still stuck? Run `./jc logs` and look at the last lines. |
-| The bar says *Run now needs the helper* | Start Job Copilot with the **Start** launcher or `./jc start`, not only Docker. |
+| The bar says *Run now needs the helper* | Start Job Copilot with the **Start** launcher or `./jc start`, not only Docker. On Windows, make sure Python is installed with *Add to PATH* ticked. |
 | The bar says *Run now needs Claude Code* | Do Setup step 4.2 and 4.3. |
 | A run stops early | Settings → Runs → click the run to read its log. Often an Apify or Firecrawl connector needs reconnecting (Setup step 5). |
 | Claude says it can't see Job Copilot | Run `./jc connect-claude`, then quit (⌘ Q) and reopen the Claude app. |
 | "Port is already allocated" | Something else uses port 3200 or 3100. Change `JC_PORT` or `RM_PORT` in the `.env` file and start again. |
-| Master CVs or applications look empty inside Resume Matcher | Your data folder must be inside your home folder. Move it, update `JC_DATA_DIR` in `.env`, and start again. |
+| Master CVs or applications look empty inside Resume Matcher | On a Mac with Colima, your data folder must be inside your home folder. Move it, update `JC_DATA_DIR` in `.env`, and start again. |
 | A master CV stays *Waiting for import* | It's imported during the next run. Press **Run now**. |
 
 All commands: run `./jc` on its own in the `job-copilot` folder.
@@ -191,7 +272,7 @@ All commands: run `./jc` on its own in the `job-copilot` folder.
 
 ```
 job-copilot/
-├── jc                        control script (setup, start, stop, backup, restore, update…)
+├── jc / jc.ps1              control script for Mac / Windows (setup, start, stop, backup, restore, update…)
 ├── docker-compose.yml        dashboard + Resume Matcher
 ├── Dockerfile                the dashboard image
 ├── RUN.md                    the playbook Claude follows on every run
@@ -202,7 +283,7 @@ job-copilot/
 │   ├── backup.py             backup and restore (standard library only)
 │   ├── call.py               call connector tools from a shell
 │   └── static/               the dashboard page (plain HTML, CSS, JS)
-├── helper/helper.py          runs on the Mac: Run now, schedule, restore
+├── helper/helper.py          runs on your computer (Mac or Windows): Run now, schedule, restore
 └── tools/fix_sections.py     one-off fix for list sections in Resume Matcher CVs
 ```
 

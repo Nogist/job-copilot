@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+WINDOWS = os.name == "nt"
 sys.path.insert(0, str(REPO))
 from copilot import backup as bk  # noqa: E402  (stdlib-only module)
 
@@ -32,7 +33,7 @@ def load_env() -> dict:
     env = {}
     f = REPO / ".env"
     if f.exists():
-        for line in f.read_text().splitlines():
+        for line in f.read_text(encoding="utf-8-sig").splitlines():
             line = line.strip()
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
@@ -59,8 +60,9 @@ lock = threading.Lock()
 
 
 def claude_bin() -> str | None:
-    for c in (shutil.which("claude"), str(Path.home() / ".local/bin/claude"), "/usr/local/bin/claude",
-              "/opt/homebrew/bin/claude"):
+    home = Path.home()
+    for c in (shutil.which("claude"), str(home / ".local/bin/claude"), str(home / ".local/bin/claude.exe"),
+              "/usr/local/bin/claude", "/opt/homebrew/bin/claude"):
         if c and Path(c).exists():
             return c
     return None
@@ -77,11 +79,14 @@ def start_run(kind: str) -> dict:
         log = LOGS / f"run-{datetime.now():%Y%m%d-%H%M%S}.log"
         cmd = [exe, "-p", PROMPT.format(kind=kind), "--allowedTools", *ALLOWED_TOOLS,
                "--disallowedTools", "Bash", "Edit", "Write", "NotebookEdit"]
-        fh = log.open("w")
+        fh = log.open("w", encoding="utf-8")
         fh.write(f"$ claude -p ... (kind={kind}) started {datetime.now():%Y-%m-%d %H:%M}\n\n")
         fh.flush()
+        # Own process group, so Stop ends Claude and everything it started.
+        group = ({"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW}
+                 if WINDOWS else {"start_new_session": True})
         state.update(proc=subprocess.Popen(cmd, cwd=REPO, stdout=fh, stderr=subprocess.STDOUT,
-                                           stdin=subprocess.DEVNULL, start_new_session=True),
+                                           stdin=subprocess.DEVNULL, **group),
                      kind=kind, started=datetime.now().isoformat(timespec="seconds"), log=str(log))
         threading.Thread(target=_wait, args=(state["proc"], fh), daemon=True).start()
         return {"ok": True, "log": log.name}
@@ -99,14 +104,17 @@ def stop_run() -> dict:
         p = state["proc"]
         if not p or p.poll() is not None:
             return {"ok": False, "error": "No run in progress."}
-        os.killpg(p.pid, signal.SIGTERM)
+        if WINDOWS:
+            subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True)
+        else:
+            os.killpg(p.pid, signal.SIGTERM)
         return {"ok": True}
 
 
 def tail(path: str | None, n: int = 25) -> str:
     if not path or not Path(path).exists():
         return ""
-    return "\n".join(Path(path).read_text(errors="replace").splitlines()[-n:])
+    return "\n".join(Path(path).read_text(encoding="utf-8", errors="replace").splitlines()[-n:])
 
 
 def dashboard_settings() -> dict:
@@ -131,7 +139,8 @@ def scheduler() -> None:
 
 
 def compose(*args: str) -> None:
-    subprocess.run(["docker", "compose", *args], cwd=REPO, check=True, capture_output=True)
+    subprocess.run(["docker", "compose", *args], cwd=REPO, check=True, capture_output=True,
+                   **({"creationflags": subprocess.CREATE_NO_WINDOW} if WINDOWS else {}))
 
 
 def do_restore(name: str) -> None:

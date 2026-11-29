@@ -1,0 +1,7 @@
+# Keep Unix line endings in the repo and in checkouts, so a Windows clone still
+# builds the same Docker image and the .env file has no stray carriage returns.
+* text=auto eol=lf
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+*.png binary
+*.zip binary

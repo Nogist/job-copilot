@@ -11,6 +11,7 @@ A backup is one zip:
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -117,7 +118,8 @@ def restore(zip_path: Path, data_root: Path, rm_volume: str = "resume-data",
                    f"rm -f /rm/{RM_DB} /rm/{RM_DB}-wal /rm/{RM_DB}-shm && cat > /rm/{RM_DB} "
                    f"&& chown $(stat -c %u:%g /rm) /rm/{RM_DB}"]
             with rm_db.open("rb") as fh:
-                r = subprocess.run(cmd, stdin=fh, capture_output=True)
+                r = subprocess.run(cmd, stdin=fh, capture_output=True,
+                                   **({"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}))
             if r.returncode:
                 raise RuntimeError(f"Couldn't restore Resume Matcher's data: {r.stderr.decode()[-300:]}")
             log("Restored Resume Matcher's data")
