@@ -22,7 +22,6 @@ Everything runs on your own computer. Your CVs and answers never go into this co
 | 🤖 | A **Claude** Pro or Max plan, the **Claude desktop app** and **Claude Code** | Your Claude plan |
 | 🕷️ | An **Apify** account: searches LinkedIn and the job boards | Free plan, then about $3–8 a month |
 | 🔥 | A **Firecrawl** account: reads company career pages | Free plan is enough to start |
-| 🐙 | A **GitHub** account with access to this repository | Free |
 
 Plan about **30 minutes** for the first setup. You only do it once per computer.
 
@@ -41,18 +40,14 @@ Plan about **30 minutes** for the first setup. You only do it once per computer.
 
 ### Step 2: Get the code
 
-1. Install **GitHub CLI**: download the macOS installer from <https://cli.github.com> and open it.
-2. Sign in to GitHub. This opens your browser; choose GitHub.com and HTTPS when asked, then follow the prompts:
+Download Job Copilot into your Documents folder:
 
-   ```bash
-   gh auth login --web
-   ```
+```bash
+cd ~/Documents && git clone https://github.com/danntata/job-copilot.git
+```
 
-3. Download Job Copilot into your Documents folder:
-
-   ```bash
-   cd ~/Documents && gh repo clone danntata/job-copilot
-   ```
+> If macOS asks to install "command line developer tools", choose **Install**, wait for it to
+> finish, then run the line above again.
 
 ### Step 3: Choose where your data lives
 
