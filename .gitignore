@@ -1,0 +1,16 @@
+# Your settings and data never go into git.
+.env
+data/
+copilot-data/
+applications/
+masters/
+*.db
+*.db-*
+*.log
+*.zip
+
+# Python and OS clutter
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

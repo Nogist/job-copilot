@@ -1,0 +1,43 @@
+# Job Copilot: the dashboard and Resume Matcher, reachable only from this computer.
+# Settings come from the .env file next to this one (run ./jc setup to create it).
+
+name: job-copilot   # one Job Copilot per computer; another copy takes over these containers
+
+services:
+  dashboard:
+    build: .
+    image: job-copilot:local
+    container_name: job-copilot
+    restart: "no"
+    ports:
+      - "127.0.0.1:${JC_PORT:-3200}:3200"
+    environment:
+      TZ: ${TZ:-UTC}
+      JC_DATA_DIR: /data
+      JC_HOST_DATA_DIR: ${JC_DATA_DIR:?Set JC_DATA_DIR in .env (run ./jc setup)}
+      JC_RM_DATA: /rm-data
+      HELPER_PORT: ${HELPER_PORT:-3299}
+      RESUME_MATCHER_URL: http://resume-matcher:3000
+      RESUME_MATCHER_PUBLIC_URL: http://localhost:${RM_PORT:-3100}
+    volumes:
+      - ${JC_DATA_DIR}:/data
+      - resume-data:/rm-data
+    depends_on:
+      - resume-matcher
+
+  resume-matcher:
+    image: ghcr.io/srbhr/resume-matcher:1.4.0
+    container_name: resume-matcher
+    restart: "no"
+    ports:
+      - "127.0.0.1:${RM_PORT:-3100}:3000"
+    environment:
+      LLM_PROVIDER: agent
+    volumes:
+      - resume-data:/app/backend/data
+      - ${JC_DATA_DIR}/applications:/work
+      - ${JC_DATA_DIR}:/masters:ro
+
+volumes:
+  resume-data:
+    name: ${RM_VOLUME:-resume-data}

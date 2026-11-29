@@ -1,0 +1,13 @@
+.git
+.env
+.venv
+data
+copilot-data
+applications
+masters
+helper
+resume-matcher
+tools
+*.zip
+*.log
+__pycache__

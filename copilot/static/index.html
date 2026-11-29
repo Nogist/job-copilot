@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Job Copilot</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%230f766e'/><path d='M9 17l5 5 9-11' stroke='white' stroke-width='3.2' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+<link rel="stylesheet" href="app.css?v=2">
+</head>
+<body>
+<div class="shell">
+  <aside class="side">
+    <div class="brand"><span class="logo">✓</span> Job Copilot</div>
+    <nav id="nav">
+      <a href="#start" data-view="start" id="nav-start">Get started <span class="count hot" id="c-start"></span></a>
+      <a href="#jobs" data-view="jobs">Jobs <span class="count" id="c-jobs"></span></a>
+      <a href="#review" data-view="review">Review <span class="count hot" id="c-review"></span></a>
+      <a href="#tracker" data-view="tracker">Tracker</a>
+      <a href="#answers" data-view="answers">Answer bank <span class="count hot" id="c-answers"></span></a>
+      <a href="#searches" data-view="searches">Searches</a>
+      <a href="#masters" data-view="masters">Master CVs <span class="count hot" id="c-masters"></span></a>
+      <a href="#settings" data-view="settings">Settings and runs</a>
+    </nav>
+    <div class="side-foot">
+      <div id="cap"></div>
+      <div id="lastrun"></div>
+    </div>
+  </aside>
+  <div class="content">
+    <div id="runbar" class="runbar" role="status"></div>
+    <main id="main"><div class="loading">Loading…</div></main>
+  </div>
+</div>
+<div id="toast" role="status"></div>
+<script src="app.js?v=2"></script>
+</body>
+</html>

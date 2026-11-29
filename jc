@@ -1,0 +1,210 @@
+#!/bin/bash
+# Job Copilot control script. Run ./jc help for the list of commands.
+set -u
+cd "$(dirname "$0")" || exit 1
+REPO="$(pwd)"
+
+say()  { printf '\n==> %s\n' "$*"; }
+fail() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
+
+load_env() {
+  [ -f .env ] || fail "No settings yet. Run: ./jc setup"
+  set -a; . ./.env; set +a
+  : "${JC_DATA_DIR:?JC_DATA_DIR is empty in .env. Run: ./jc setup}"
+  JC_PORT="${JC_PORT:-3200}"; RM_PORT="${RM_PORT:-3100}"; HELPER_PORT="${HELPER_PORT:-3299}"
+  STATE="$JC_DATA_DIR/copilot-data"
+  [ -z "${TZ:-}" ] && [ -L /etc/localtime ] && export TZ="$(readlink /etc/localtime | sed "s#.*/zoneinfo/##")"
+  mkdir -p "$STATE/logs" "$STATE/backups" "$JC_DATA_DIR/applications" "$JC_DATA_DIR/masters"
+}
+
+ensure_docker() {
+  command -v docker >/dev/null 2>&1 || fail "Docker isn't installed. Install Docker Desktop (README, step 1) and try again."
+  docker info >/dev/null 2>&1 && return
+  if [ -d "/Applications/Docker.app" ]; then
+    say "Starting Docker Desktop (this can take a minute)"
+    open -a Docker
+  elif command -v colima >/dev/null 2>&1; then
+    say "Starting Colima"
+    colima start >/dev/null 2>&1
+  fi
+  for _ in $(seq 1 90); do docker info >/dev/null 2>&1 && return; sleep 2; done
+  fail "Docker didn't start. Open Docker Desktop yourself, wait for it to say it's running, then try again."
+}
+
+helper_running() { curl -fsS -m 2 "http://127.0.0.1:$HELPER_PORT/status" >/dev/null 2>&1; }
+
+start_helper() {
+  helper_running && return
+  command -v python3 >/dev/null 2>&1 || { echo "Note: python3 not found, so the Run now button is off. See README."; return; }
+  nohup python3 helper/helper.py >"$STATE/logs/helper.log" 2>&1 &
+  echo $! >"$STATE/helper.pid"
+  sleep 1
+}
+
+stop_helper() {
+  [ -f "$STATE/helper.pid" ] && kill "$(cat "$STATE/helper.pid")" 2>/dev/null
+  rm -f "$STATE/helper.pid"
+  pkill -f "$REPO/helper/helper.py" 2>/dev/null
+  pkill -f "python3 helper/helper.py" 2>/dev/null
+  true
+}
+
+cmd_setup() {
+  say "Setting up Job Copilot"
+  if [ -f .env ] && grep -q '^JC_DATA_DIR=.\+' .env; then
+    echo "Already set up. Your data folder: $(grep '^JC_DATA_DIR=' .env | cut -d= -f2-)"
+    echo "To change it, edit the .env file in $REPO"
+    return
+  fi
+  DEFAULT="$HOME/Documents/Job-Copilot-Data"
+  echo "Where should your data (CVs, applications, backups) be kept?"
+  printf "Press Enter for %s, or type another folder: " "$DEFAULT"
+  read -r ANSWER
+  DIR="${ANSWER:-$DEFAULT}"
+  DIR="${DIR/#\~/$HOME}"
+  mkdir -p "$DIR" || fail "Couldn't create $DIR"
+  DIR="$(cd "$DIR" && pwd)"
+  sed "s|^JC_DATA_DIR=.*|JC_DATA_DIR=$DIR|" .env.example >.env
+  load_env
+  echo "Saved. Your data folder is $DIR"
+  echo "Next: ./jc start"
+}
+
+cmd_start() {
+  load_env
+  ensure_docker
+  # A Resume Matcher container made by the old setup script must make way for this one.
+  if docker ps -a --format '{{.Names}}' | grep -qx resume-matcher && \
+     [ -z "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' resume-matcher)" ]; then
+    say "Replacing the old Resume Matcher container (its saved data is kept)"
+    docker rm -f resume-matcher >/dev/null
+  fi
+  say "Starting Job Copilot (the first start downloads about 2 GB and takes a few minutes)"
+  docker compose up -d --build || fail "Docker couldn't start the app. Run ./jc logs and see the README's troubleshooting section."
+  printf "Waiting for the dashboard"
+  for _ in $(seq 1 90); do
+    curl -fsS -m 3 "http://localhost:$JC_PORT/api/summary" >/dev/null 2>&1 && break
+    printf "."; sleep 2
+  done
+  echo
+  for _ in $(seq 1 90); do
+    curl -fsS -m 3 "http://localhost:$RM_PORT/api/v1/health" >/dev/null 2>&1 && break
+    sleep 2
+  done
+  STATUS="$(curl -fsS -m 10 "http://localhost:$RM_PORT/api/v1/status" 2>/dev/null || true)"
+  case "$STATUS" in
+    *'"agent_mode":true'*|*'"agent_mode": true'*) ;;
+    *) curl -fsS -m 10 -X PUT "http://localhost:$RM_PORT/api/v1/config/llm-api-key" \
+         -H 'Content-Type: application/json' -d '{"provider":"agent"}' >/dev/null 2>&1 ;;
+  esac
+  start_helper
+  say "Job Copilot is running"
+  echo "Dashboard:       http://localhost:$JC_PORT"
+  echo "Resume Matcher:  http://localhost:$RM_PORT"
+  helper_running && echo "Run now button:  ready" || echo "Run now button:  off (see $STATE/logs/helper.log)"
+  [ "${1:-}" = "--no-open" ] || open "http://localhost:$JC_PORT" 2>/dev/null || true
+}
+
+cmd_stop() {
+  load_env
+  stop_helper
+  docker compose stop >/dev/null 2>&1
+  echo "Job Copilot is stopped."
+  if [ "${1:-}" = "--all" ] && [ -z "$(docker ps -q 2>/dev/null)" ] && command -v colima >/dev/null 2>&1; then
+    colima stop && echo "Colima is stopped."
+  fi
+}
+
+cmd_status() {
+  load_env
+  docker compose ps
+  helper_running && echo "Helper: running on port $HELPER_PORT" || echo "Helper: not running"
+  echo "Data folder: $JC_DATA_DIR"
+}
+
+cmd_connect_claude() {
+  load_env
+  DOCKER="$(command -v docker)"
+  say "Connecting Claude Code"
+  if command -v claude >/dev/null 2>&1; then
+    claude mcp remove job-copilot -s user >/dev/null 2>&1
+    claude mcp remove resume-matcher -s user >/dev/null 2>&1
+    claude mcp add --scope user job-copilot -- "$DOCKER" exec -i job-copilot python -m copilot.mcp_server >/dev/null
+    claude mcp add --scope user resume-matcher -- "$DOCKER" exec -i -w /app/backend resume-matcher python -m app.mcp_server.server >/dev/null
+    echo "Done. Check with: claude mcp list"
+  else
+    echo "Claude Code isn't installed, skipping (README, step 4)."
+  fi
+  CFG="$HOME/Library/Application Support/Claude/claude_desktop_config.json"
+  if [ -d "$(dirname "$CFG")" ]; then
+    say "Connecting the Claude desktop app"
+    [ -f "$CFG" ] && cp "$CFG" "$CFG.backup-$(date +%Y%m%d-%H%M%S)"
+    python3 - "$CFG" "$DOCKER" <<'PY'
+import json, sys, os
+path, docker = sys.argv[1:]
+cfg = json.load(open(path)) if os.path.exists(path) and os.path.getsize(path) else {}
+s = cfg.setdefault("mcpServers", {})
+s["job-copilot"] = {"command": docker, "args": ["exec", "-i", "job-copilot", "python", "-m", "copilot.mcp_server"]}
+s["resume-matcher"] = {"command": docker, "args": ["exec", "-i", "-w", "/app/backend", "resume-matcher", "python", "-m", "app.mcp_server.server"]}
+json.dump(cfg, open(path, "w"), indent=2)
+PY
+    echo "Done. Quit the Claude app fully (Cmd+Q) and open it again."
+  fi
+}
+
+cmd_backup() {
+  load_env
+  R="$(curl -fsS -m 300 -X POST "http://localhost:$JC_PORT/api/backups")" || fail "The dashboard isn't running. Run ./jc start first."
+  NAME="$(printf '%s' "$R" | python3 -c 'import sys,json; print(json.load(sys.stdin)["name"])')"
+  echo "Backup saved: $STATE/backups/$NAME"
+}
+
+cmd_restore() {
+  load_env
+  ZIP="${1:-}"
+  [ -n "$ZIP" ] && [ -f "$ZIP" ] || fail "Usage: ./jc restore /path/to/job-copilot-backup.zip"
+  ensure_docker
+  stop_helper
+  say "Stopping Job Copilot"
+  docker compose stop >/dev/null 2>&1
+  docker compose create >/dev/null 2>&1   # makes sure Resume Matcher's storage exists
+  say "Restoring $(basename "$ZIP")"
+  python3 -c "import sys; sys.path.insert(0, '$REPO'); from copilot import backup as b; b.restore(sys.argv[1], sys.argv[2], rm_volume=sys.argv[3])" "$ZIP" "$JC_DATA_DIR" "${RM_VOLUME:-resume-data}" \
+    || fail "Restore failed. Your previous database was kept in $STATE."
+  cmd_start --no-open
+}
+
+cmd_logs() { load_env; docker compose logs --tail "${1:-80}"; echo; tail -20 "$STATE/logs/helper.log" 2>/dev/null; }
+
+cmd_update() {
+  load_env
+  say "Getting the latest version"
+  git pull --ff-only || fail "Couldn't update. If you changed files in this folder, see the README."
+  stop_helper
+  cmd_start "$@"
+}
+
+case "${1:-help}" in
+  setup)          cmd_setup ;;
+  start)          shift; cmd_start "$@" ;;
+  stop)           shift; cmd_stop "$@" ;;
+  status)         cmd_status ;;
+  connect-claude) cmd_connect_claude ;;
+  backup)         cmd_backup ;;
+  restore)        shift; cmd_restore "$@" ;;
+  logs)           shift; cmd_logs "$@" ;;
+  update)         shift; cmd_update "$@" ;;
+  *) cat <<'EOF'
+Job Copilot commands (run them in this folder):
+  ./jc setup            first time only: choose your data folder
+  ./jc start            start everything and open the dashboard
+  ./jc stop             stop everything (add --all to also stop Colima)
+  ./jc status           show what's running
+  ./jc connect-claude   connect Claude Code and the Claude app to Job Copilot
+  ./jc backup           save a backup file
+  ./jc restore FILE     restore a backup file (replaces current data)
+  ./jc logs             show recent logs, for troubleshooting
+  ./jc update           get the latest version and restart
+EOF
+  ;;
+esac

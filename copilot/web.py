@@ -1,0 +1,438 @@
+"""Local dashboard: http://localhost:3200"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import os
+import re
+import shutil
+
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
+
+from . import backup as bk
+from . import db
+
+RM_DATA = Path(os.environ.get("JC_RM_DATA", "/rm-data"))
+HOST_DATA_DIR = os.environ.get("JC_HOST_DATA_DIR", str(db.DATA_ROOT))
+
+app = FastAPI(title="Job Copilot")
+
+
+@app.middleware("http")
+async def no_stale_pages(request, call_next):
+    """Browsers must re-check the page and scripts, so an update shows up on the next reload."""
+    resp = await call_next(request)
+    if not request.url.path.startswith("/api/"):
+        resp.headers["Cache-Control"] = "no-cache"
+    return resp
+STATIC = Path(__file__).parent / "static"
+
+
+def con():
+    return db.connect()
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    db.init()
+
+
+# ---------------------------------------------------------------- summary
+
+@app.get("/api/summary")
+def summary():
+    c = con()
+    by_status = {r["status"]: r["n"] for r in c.execute(
+        "SELECT status, COUNT(*) n FROM jobs GROUP BY status")}
+    s = db.get_settings(c)
+    last = db.row(c.execute("SELECT * FROM runs ORDER BY id DESC LIMIT 1").fetchone())
+    review_answers = c.execute(
+        "SELECT COUNT(*) FROM answers WHERE status='needs_review'").fetchone()[0]
+    due = c.execute(
+        "SELECT COUNT(*) FROM jobs WHERE follow_up_date IS NOT NULL AND follow_up_date <= date('now')"
+        " AND status IN ('applied','contacted','interviewing')").fetchone()[0]
+    return {
+        "by_status": by_status,
+        "total": sum(by_status.values()),
+        "tailored_today": db.tailored_today(c),
+        "daily_cap": s["daily_cap"],
+        "last_run": last,
+        "answers_to_review": review_answers,
+        "follow_ups_due": due,
+        "current_run": db.row(c.execute("SELECT id, kind, started_at, step FROM runs WHERE status='running'"
+                                        " ORDER BY id DESC LIMIT 1").fetchone()),
+        "helper_url": f"http://127.0.0.1:{os.environ.get('HELPER_PORT', '3299')}",
+        "masters_waiting": c.execute("SELECT COUNT(*) FROM masters WHERE status='waiting_import'").fetchone()[0],
+    }
+
+
+@app.get("/api/setup")
+def setup_status():
+    c = con()
+    s = db.get_settings(c)
+    core_open = c.execute("SELECT COUNT(*) FROM answers WHERE core=1 AND answer=''").fetchone()[0]
+    return {
+        "data_folder": HOST_DATA_DIR,
+        "steps": [
+            {"key": "profile", "label": "Add your name", "done": bool(s["profile_name"]), "href": "#settings"},
+            {"key": "masters", "label": "Upload at least one master CV", "href": "#masters",
+             "done": c.execute("SELECT COUNT(*) FROM masters WHERE status!='archived'").fetchone()[0] > 0},
+            {"key": "searches", "label": "Create a search with job titles and locations", "href": "#searches",
+             "done": c.execute("SELECT COUNT(*) FROM searches WHERE enabled=1 AND keywords!='[]' AND locations!='[]'").fetchone()[0] > 0},
+            {"key": "authorisation", "label": "Say where you can legally work", "href": "#settings",
+             "done": bool(s["work_authorization"])},
+            {"key": "answers", "label": f"Answer the starting questions ({core_open} left)", "href": "#answers",
+             "done": core_open == 0},
+            {"key": "run", "label": "Run the copilot once", "href": "#settings",
+             "done": c.execute("SELECT COUNT(*) FROM runs").fetchone()[0] > 0},
+        ],
+    }
+
+
+# --------------------------------------------------------------- settings
+
+@app.get("/api/settings")
+def get_settings():
+    return db.get_settings(con())
+
+
+@app.put("/api/settings")
+def put_settings(values: dict = Body(...)):
+    try:
+        return db.set_settings(con(), values)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+# ---------------------------------------------------------------- masters
+
+ALLOWED_CV = {".docx", ".doc", ".pdf", ".md", ".txt"}
+
+
+def _master_view(m: dict, s: dict) -> dict:
+    m["editor_url"] = f"{s['resume_matcher_public_url']}/builder?id={m['rm_resume_id']}" if m.get("rm_resume_id") else ""
+    m["file_exists"] = (db.DATA_ROOT / m["file_path"]).exists()
+    return m
+
+
+@app.get("/api/masters")
+def masters(include_archived: bool = False):
+    c = con()
+    s = db.get_settings(c)
+    sql = "SELECT * FROM masters" + ("" if include_archived else " WHERE status!='archived'") + " ORDER BY status='archived', id"
+    return [_master_view(m, s) for m in db.rows(c.execute(sql))]
+
+
+def _save_upload(f: UploadFile) -> str:
+    ext = Path(f.filename or "").suffix.lower()
+    if ext not in ALLOWED_CV:
+        raise HTTPException(400, f"Upload a Word, PDF, Markdown or text file (got {ext or 'no extension'})")
+    db.MASTERS_DIR.mkdir(parents=True, exist_ok=True)
+    stem = re.sub(r'[/\\:*?"<>|]', "", Path(f.filename).stem).strip() or "CV"
+    dest = db.MASTERS_DIR / f"{stem}{ext}"
+    i = 2
+    while dest.exists():
+        dest = db.MASTERS_DIR / f"{stem} ({i}){ext}"
+        i += 1
+    with dest.open("wb") as out:
+        shutil.copyfileobj(f.file, out)
+    return dest.relative_to(db.DATA_ROOT).as_posix()
+
+
+@app.post("/api/masters")
+def upload_master(file: UploadFile = File(...), label: str = Form("")):
+    c = con()
+    rel = _save_upload(file)
+    first = c.execute("SELECT COUNT(*) FROM masters WHERE status!='archived'").fetchone()[0] == 0
+    cur = c.execute("INSERT INTO masters(label, track, region, file_path, status, uploaded_at, is_fallback) VALUES (?,'','',?,?,?,?)",
+                    (label.strip() or Path(rel).stem, rel, "waiting_import", db.now(), 1 if first else 0))
+    c.commit()
+    return _master_view(db.row(c.execute("SELECT * FROM masters WHERE id=?", (cur.lastrowid,)).fetchone()), db.get_settings(c))
+
+
+@app.post("/api/masters/{master_id}/replace")
+def replace_master(master_id: int, file: UploadFile = File(...)):
+    c = con()
+    old = db.row(c.execute("SELECT * FROM masters WHERE id=?", (master_id,)).fetchone())
+    if not old:
+        raise HTTPException(404, "not found")
+    rel = _save_upload(file)
+    cur = c.execute(
+        "INSERT INTO masters(label, track, region, used_for, file_path, status, uploaded_at, title_groups,"
+        " locations, is_fallback, replaces_id) VALUES (?,?,?,?,?,?,?,?,?,0,?)",
+        (old["label"], old["track"], old["region"], old["used_for"], rel, "waiting_import", db.now(),
+         json.dumps(old["title_groups"] or []), json.dumps(old["locations"] or []), master_id))
+    c.commit()
+    return {"id": cur.lastrowid, "replaces": master_id}
+
+
+@app.put("/api/masters/{master_id}")
+def update_master(master_id: int, m: dict = Body(...)):
+    c = con()
+    vals = {k: (json.dumps(v) if k in ("title_groups", "locations") else v)
+            for k, v in m.items() if k in {"label", "used_for", "title_groups", "locations", "is_fallback", "notes", "status"}}
+    if vals.get("status") not in (None, "archived", "ready", "waiting_import"):
+        raise HTTPException(400, "bad status")
+    if vals.get("is_fallback"):
+        c.execute("UPDATE masters SET is_fallback=0")
+    if vals:
+        c.execute(f"UPDATE masters SET {', '.join(f'{k}=?' for k in vals)} WHERE id=?", (*vals.values(), master_id))
+        c.commit()
+    return _master_view(db.row(c.execute("SELECT * FROM masters WHERE id=?", (master_id,)).fetchone()), db.get_settings(c))
+
+
+@app.get("/api/runs")
+def runs(limit: int = 30):
+    return db.rows(con().execute("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,)))
+
+
+# --------------------------------------------------- searches / watchlist
+
+def _crud(table: str, fields: set[str], json_fields: set[str] = frozenset()):
+    def enc(d):
+        return {k: (json.dumps(v) if k in json_fields else v) for k, v in d.items() if k in fields}
+
+    @app.get(f"/api/{table}", name=f"list_{table}")
+    def _list():
+        return db.rows(con().execute(f"SELECT * FROM {table} ORDER BY id"))
+
+    @app.post(f"/api/{table}", name=f"create_{table}")
+    def _create(item: dict = Body(...)):
+        c, v = con(), enc(item)
+        if not v:
+            raise HTTPException(400, "nothing to save")
+        cur = c.execute(f"INSERT INTO {table} ({', '.join(v)}) VALUES ({', '.join('?' * len(v))})",
+                        tuple(v.values()))
+        c.commit()
+        return db.row(c.execute(f"SELECT * FROM {table} WHERE id=?", (cur.lastrowid,)).fetchone())
+
+    @app.put(f"/api/{table}/{{item_id}}", name=f"update_{table}")
+    def _update(item_id: int, item: dict = Body(...)):
+        c, v = con(), enc(item)
+        if v:
+            c.execute(f"UPDATE {table} SET {', '.join(f'{k}=?' for k in v)} WHERE id=?",
+                      (*v.values(), item_id))
+            c.commit()
+        return db.row(c.execute(f"SELECT * FROM {table} WHERE id=?", (item_id,)).fetchone())
+
+    @app.delete(f"/api/{table}/{{item_id}}", name=f"delete_{table}")
+    def _delete(item_id: int):
+        c = con()
+        c.execute(f"DELETE FROM {table} WHERE id=?", (item_id,))
+        c.commit()
+        return {"deleted": item_id}
+
+
+_crud("searches", {"name", "title_group", "scopes", "keywords", "sources", "priority", "enabled", "notes", "locations"},
+      {"scopes", "keywords", "sources", "locations"})
+_crud("watchlist", {"company", "sector", "careers_url", "ats", "enabled", "notes"})
+
+
+# -------------------------------------------------------------------- jobs
+
+SORTS = {
+    "score": "COALESCE(fit_score, -1) DESC, found_at DESC",
+    "newest": "COALESCE(posted_at, found_at) DESC",
+    "found": "found_at DESC",
+    "company": "company COLLATE NOCASE, title COLLATE NOCASE",
+}
+
+
+@app.get("/api/jobs")
+def list_jobs(
+    status: str | None = None,
+    eligibility: str | None = None,
+    scope: str | None = None,
+    q: str | None = None,
+    min_score: int | None = None,
+    sort: str = "score",
+    limit: int = Query(300, le=2000),
+):
+    where, args = [], []
+    if status:
+        sts = status.split(",")
+        where.append(f"status IN ({','.join('?' * len(sts))})")
+        args += sts
+    if eligibility:
+        if eligibility == "unscored":
+            where.append("eligibility IS NULL")
+        else:
+            where.append("eligibility=?")
+            args.append(eligibility)
+    if scope:
+        where.append("scope=?")
+        args.append(scope)
+    if min_score is not None:
+        where.append("fit_score>=?")
+        args.append(min_score)
+    if q:
+        where.append("(title LIKE ? OR company LIKE ? OR location LIKE ?)")
+        args += [f"%{q}%"] * 3
+    sql = ("SELECT id, title, company, location, country, scope, work_mode, source, sources, posted_at,"
+           " found_at, salary_text, salary_qar_month, eligibility, skip_reason, fit_score, master_id, location_priority,"
+           " status, override, follow_up_date, applied_at, tailored_at, prefill_status, apply_url, url"
+           " FROM jobs")
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += f" ORDER BY {SORTS.get(sort, SORTS['score'])} LIMIT ?"
+    return db.rows(con().execute(sql, (*args, limit)))
+
+
+@app.get("/api/jobs/{job_id}")
+def job(job_id: int):
+    j = db.get_job(con(), job_id)
+    if not j:
+        raise HTTPException(404, "not found")
+    return j
+
+
+@app.patch("/api/jobs/{job_id}")
+def patch_job(job_id: int, fields: dict = Body(...)):
+    allowed = {"status", "notes", "follow_up_date", "eligibility", "skip_reason", "override",
+               "cover_letter", "outreach", "screening", "apply_url", "tailor_notes"}
+    fields = {k: v for k, v in fields.items() if k in allowed}
+    try:
+        return db.update_job(con(), job_id, fields)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/jobs/{job_id}/queue")
+def queue_job(job_id: int):
+    c = con()
+    j = db.get_job(c, job_id)
+    if not j:
+        raise HTTPException(404, "not found")
+    if j["status"] not in ("new", "skipped"):
+        raise HTTPException(400, f"job is already {j['status']}")
+    return db.update_job(c, job_id, {"status": "queued", "override": 1 if j["eligibility"] == "skip" else j["override"]},
+                         event="queued by you")
+
+
+@app.post("/api/jobs/{job_id}/retailor")
+def retailor_job(job_id: int, body: dict = Body(default={})):
+    c = con()
+    j = db.get_job(c, job_id)
+    if not j:
+        raise HTTPException(404, "not found")
+    fields = {"status": "queued"}
+    if "tailor_notes" in body:
+        fields["tailor_notes"] = body["tailor_notes"]
+    return db.update_job(c, job_id, fields, event="re-tailor requested")
+
+
+@app.get("/api/jobs/{job_id}/file/{kind}")
+def job_file(job_id: int, kind: str):
+    j = db.get_job(con(), job_id)
+    if not j or kind not in ("cv", "cover"):
+        raise HTTPException(404, "not found")
+    name = j["cv_file"] if kind == "cv" else j["cover_file"]
+    if not name or not j["folder"]:
+        raise HTTPException(404, "file not created yet")
+    path = (db.APPLICATIONS / j["folder"] / name).resolve()
+    if db.APPLICATIONS.resolve() not in path.parents or not path.exists():
+        raise HTTPException(404, "file missing")
+    return FileResponse(path, media_type="application/pdf", filename=name,
+                        content_disposition_type="inline")
+
+
+# ----------------------------------------------------------------- answers
+
+@app.get("/api/answers")
+def answers(status: str | None = None, q: str | None = None):
+    where, args = [], []
+    if status:
+        where.append("status=?")
+        args.append(status)
+    if q:
+        where.append("(question LIKE ? OR answer LIKE ? OR category LIKE ?)")
+        args += [f"%{q}%"] * 3
+    sql = "SELECT * FROM answers"
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY core DESC, category, id"
+    return db.rows(con().execute(sql, args))
+
+
+@app.post("/api/answers")
+def create_answer(a: dict = Body(...)):
+    c = con()
+    cur = c.execute(
+        "INSERT INTO answers(category, question, answer, source, status, notes, updated_at) VALUES (?,?,?,?,?,?,?)",
+        (a.get("category") or "Other", a["question"], a.get("answer", ""), "you",
+         a.get("status", "approved"), a.get("notes", ""), db.now()))
+    c.commit()
+    return db.row(c.execute("SELECT * FROM answers WHERE id=?", (cur.lastrowid,)).fetchone())
+
+
+@app.put("/api/answers/{answer_id}")
+def update_answer(answer_id: int, a: dict = Body(...)):
+    c = con()
+    fields = {k: v for k, v in a.items() if k in {"category", "question", "answer", "status", "notes"}}
+    if not fields:
+        raise HTTPException(400, "nothing to save")
+    fields["updated_at"] = db.now()
+    c.execute(f"UPDATE answers SET {', '.join(f'{k}=?' for k in fields)} WHERE id=?",
+              (*fields.values(), answer_id))
+    c.commit()
+    return db.row(c.execute("SELECT * FROM answers WHERE id=?", (answer_id,)).fetchone())
+
+
+@app.delete("/api/answers/{answer_id}")
+def delete_answer(answer_id: int):
+    c = con()
+    c.execute("DELETE FROM answers WHERE id=?", (answer_id,))
+    c.commit()
+    return {"deleted": answer_id}
+
+
+# ---------------------------------------------------------------- backups
+
+@app.get("/api/backups")
+def list_backups():
+    db.BACKUPS.mkdir(parents=True, exist_ok=True)
+    out = []
+    for p in sorted(db.BACKUPS.glob("*.zip"), reverse=True):
+        try:
+            man = bk.read_manifest(p)
+        except Exception:
+            man = {}
+        out.append({"name": p.name, "bytes": p.stat().st_size, "manifest": man})
+    return {"folder": f"{HOST_DATA_DIR.rstrip('/')}/copilot-data/backups", "backups": out}
+
+
+@app.post("/api/backups")
+def create_backup():
+    p = bk.make_backup(db.DATA_ROOT, RM_DATA if RM_DATA.exists() else None, db.BACKUPS)
+    return {"name": p.name, "bytes": p.stat().st_size, "manifest": bk.read_manifest(p)}
+
+
+@app.get("/api/backups/{name}")
+def download_backup(name: str):
+    p = (db.BACKUPS / name).resolve()
+    if p.parent != db.BACKUPS.resolve() or not p.exists():
+        raise HTTPException(404, "not found")
+    return FileResponse(p, media_type="application/zip", filename=name)
+
+
+@app.post("/api/backups/upload")
+def upload_backup(file: UploadFile = File(...)):
+    if not (file.filename or "").endswith(".zip"):
+        raise HTTPException(400, "Choose a Job Copilot backup (.zip)")
+    db.BACKUPS.mkdir(parents=True, exist_ok=True)
+    dest = db.BACKUPS / Path(file.filename).name
+    with dest.open("wb") as out:
+        shutil.copyfileobj(file.file, out)
+    try:
+        man = bk.read_manifest(dest)
+    except Exception:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(400, "That file isn't a Job Copilot backup")
+    return {"name": dest.name, "manifest": man}
+
+
+app.mount("/", StaticFiles(directory=STATIC, html=True), name="static")
