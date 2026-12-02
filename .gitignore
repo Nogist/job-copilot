@@ -1,5 +1,4 @@
 # Your settings and data never go into git.
-.env
 data/
 copilot-data/
 applications/
@@ -14,3 +13,5 @@ masters/
 __pycache__/
 *.pyc
 .DS_Store
+config.bat
+node_modules
