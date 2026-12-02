@@ -17,18 +17,20 @@ async function api(path, opts = {}) {
   if (!r.ok) {
     let msg = r.statusText;
     try { msg = (await r.json()).detail || msg; } catch {}
-    toast(msg);
+    if (Array.isArray(msg)) msg = msg.map((x) => x.msg || x).join("; ");
+    toast(msg, true);
     throw new Error(msg);
   }
   return r.json();
 }
 
-function toast(msg) {
+function toast(msg, isError = false) {
   const t = $("#toast");
   t.textContent = msg;
+  t.classList.toggle("err", !!isError);
   t.classList.add("on");
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => t.classList.remove("on"), 2200);
+  toast._t = setTimeout(() => t.classList.remove("on", "err"), isError ? 4200 : 2400);
 }
 
 const SCOPE_LABEL = { qatar: "Qatar", gulf_remote: "Gulf remote", remote: "Remote" };
@@ -104,6 +106,25 @@ async function viewJobs() {
   main().innerHTML = `
     <h1>Jobs</h1>
     <p class="sub">Everything the copilot found, best fit first.</p>
+    <div class="card pad" id="add-link-box" style="margin-bottom:14px">
+      <h2 style="margin:0 0 6px;font-size:15px">Add a job by link</h2>
+      <p class="small muted" style="margin:0 0 10px">Paste a posting URL. We show a short summary; you confirm before it is saved.</p>
+      <div class="row">
+        <input type="url" id="add-url" placeholder="https://…" style="flex:1;min-width:200px" autocomplete="off">
+        <button class="primary" id="add-lookup">Look up</button>
+      </div>
+      <div id="add-preview" hidden style="margin-top:12px;padding-top:12px;border-top:1px solid var(--line)">
+        <div class="field"><label>Title</label><input type="text" id="add-title"></div>
+        <div class="field"><label>Company</label><input type="text" id="add-company"></div>
+        <div class="field"><label>Location</label><input type="text" id="add-location" placeholder="Optional"></div>
+        <div class="field"><label>Summary from the page</label>
+          <p class="small" id="add-summary" style="margin:0;white-space:pre-wrap;color:var(--muted)"></p></div>
+        <div class="row">
+          <button class="primary" id="add-save">Add job</button>
+          <button type="button" id="add-cancel">Cancel</button>
+        </div>
+      </div>
+    </div>
     <div class="bar">
       <input type="search" id="f-q" placeholder="Search title, company, location" value="${esc(jobFilters.q)}">
       <select id="f-elig"><option value="">Any eligibility</option><option value="apply">Eligible</option>
@@ -121,7 +142,66 @@ async function viewJobs() {
   }
   let t;
   $("#f-q").oninput = (e) => { clearTimeout(t); t = setTimeout(() => { jobFilters.q = e.target.value; loadJobs(); }, 250); };
+  wireAddByLink();
   await loadJobs();
+}
+
+function wireAddByLink() {
+  const preview = $("#add-preview");
+  const hide = () => { preview.hidden = true; };
+  $("#add-cancel").onclick = hide;
+  $("#add-lookup").onclick = async () => {
+    const url = $("#add-url").value.trim();
+    if (!url) { toast("Paste a job link first", true); return; }
+    const btn = $("#add-lookup");
+    btn.disabled = true; btn.textContent = "Looking up…";
+    try {
+      const p = await api("/jobs/preview-url", { method: "POST", body: { url } });
+      $("#add-title").value = p.title || "";
+      $("#add-company").value = p.company || "";
+      $("#add-location").value = p.location || "";
+      $("#add-summary").textContent = p.description
+        ? (p.description.length > 420 ? p.description.slice(0, 420) + "…" : p.description)
+        : (p.summary || "No description text on the page.");
+      preview.dataset.url = p.url || url;
+      preview.dataset.source = p.source || "manual";
+      preview.dataset.description = p.description || "";
+      preview.hidden = false;
+      toast("Summary ready — check and add");
+    } catch {
+      hide();
+      /* api() already toasted “not added” style errors */
+    } finally {
+      btn.disabled = false; btn.textContent = "Look up";
+    }
+  };
+  $("#add-url").onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); $("#add-lookup").click(); } };
+  $("#add-save").onclick = async () => {
+    const btn = $("#add-save");
+    btn.disabled = true;
+    try {
+      const r = await api("/jobs/from-url", {
+        method: "POST",
+        body: {
+          url: preview.dataset.url || $("#add-url").value.trim(),
+          title: $("#add-title").value.trim(),
+          company: $("#add-company").value.trim(),
+          location: $("#add-location").value.trim(),
+          description: preview.dataset.description || "",
+          source: preview.dataset.source || "manual",
+        },
+      });
+      toast(r.message || "Added");
+      $("#add-url").value = "";
+      hide();
+      await loadJobs();
+      refreshSide();
+    } catch {
+      /* toast already shown */
+    } finally {
+      btn.disabled = false;
+    }
+  };
 }
 
 async function loadJobs() {
@@ -183,6 +263,8 @@ async function openJob(id) {
       <dt>CV to use</dt><dd>${esc(masterLabel(j.master_id) || "Chosen when scored")}</dd>
       <dt>Apply</dt><dd>${j.apply_url ? `<a href="${esc(j.apply_url)}" target="_blank" rel="noopener">Open application page ↗</a>` : "No link"}</dd>
     </dl>
+    ${(j.status === "new" && (j.fit_score ?? 0) >= 55 && (j.fit_score ?? 0) < 70)
+      ? `<div class="banner warn"><b>Recommend tailor:</b> score is mid-range, but a job-specific rewrite can still raise your odds.</div>` : ""}
     <div class="row" style="margin:16px 0">
       ${["new", "skipped"].includes(j.status) ? `<button class="primary" data-act="queue">Tailor this</button>` : ""}
       ${["tailored", "ready"].includes(j.status) ? `<a class="btn primary" href="#review/${j.id}">Open in Review</a>` : ""}
@@ -190,10 +272,10 @@ async function openJob(id) {
       <select data-act="status">${Object.entries(STATUS_LABEL).map(([k, v]) =>
         `<option value="${k}" ${k === j.status ? "selected" : ""}>${v}</option>`).join("")}</select>
     </div>
-    <h3>Notes to Claude for tailoring</h3>
-    <textarea rows="3" data-act="tnotes" placeholder="e.g. Emphasise the PCI DSS work; address the Azure gap">${esc(j.tailor_notes)}</textarea>
+    <h3>Notes for tailoring</h3>
+    <textarea rows="3" data-act="tnotes" placeholder="e.g. Software Engineer framing; hide dates for DevOps; lead with Azure from existing bullets">${esc(j.tailor_notes)}</textarea>
     <div class="row" style="margin-top:6px"><button class="small" data-act="retailor">${j.cv_file ? "Re-tailor with these notes" : "Tailor with these notes"}</button>
-      <span class="small faint">Queued for the next run. Earlier versions are kept.</span></div>
+      <span class="small faint">Queued — then ask Cursor to run Job Copilot. Earlier versions are kept.</span></div>
     <h3>Your notes</h3>
     <textarea rows="3" data-act="notes" placeholder="Your own notes on this job">${esc(j.notes)}</textarea>
     <h3>Posting</h3>
@@ -240,9 +322,11 @@ async function viewReview(arg) {
 }
 
 async function renderReview(id) {
-  const j = await api(`/jobs/${id}`);
+  const [j, bank] = await Promise.all([api(`/jobs/${id}`), api("/answers").catch(() => [])]);
   const pane = $("#review-pane");
   const screening = j.screening || [];
+  const approvedBank = (bank || []).filter((a) => a.status === "approved" && (a.answer || "").trim());
+  const bankPreview = approvedBank.slice(0, 12);
   pane.innerHTML = `
     <div class="card pad">
       <div class="row" style="justify-content:space-between">
@@ -269,15 +353,21 @@ async function renderReview(id) {
         <textarea rows="14" data-f="cover_letter">${esc(j.cover_letter)}</textarea>
         <div class="row" style="margin-top:6px">
           ${j.cover_file ? `<a class="btn small" href="/api/jobs/${id}/file/cover" target="_blank">Open PDF ↗</a>` : ""}
-          <span class="small faint">Edits here update the text Claude uses; ask Claude to re-render the PDF after big changes.</span>
+          <span class="small faint">Edits save for prefill; re-tailor or ask Cursor to re-render the PDF after big changes.</span>
         </div>
-        <h3>Screening answers</h3>
+        <h3>Screening answers for this job</h3>
         ${screening.length ? screening.map((s, i) => `
           <div class="qa"><div class="q">${esc(s.question)} ${s.needs_review ? `<span class="tag unclear">check this</span>` : ""}</div>
           <div class="a"><span>${esc(s.answer)}</span><button class="small" data-copy="${i}">Copy</button></div></div>`).join("")
-          : `<p class="muted small">The form's questions are captured when Claude prefills it. Common ones come from the answer bank.</p>`}
-        <h3>Notes to Claude</h3>
-        <textarea rows="3" data-f="tailor_notes" placeholder="What should change? e.g. lead with the SIEM work">${esc(j.tailor_notes)}</textarea>
+          : `<div class="card empty" style="padding:12px"><b>None captured for this application yet</b>
+            <p class="small muted" style="margin:6px 0 0">They should be drafted on the next tailor/re-tailor from the posting + answer bank. Do not approve for prefill until you have reviewed answers against the application page.</p></div>`}
+        ${bankPreview.length ? `<h3>Answer bank (approved)</h3>
+          <p class="small muted">Reusable answers ready for forms. Edit them under Answers.</p>
+          ${bankPreview.map((a) => `
+            <div class="qa"><div class="q">${esc(a.question)}</div>
+            <div class="a"><span>${esc(a.answer)}</span></div></div>`).join("")}` : ""}
+        <h3>Notes for re-tailor</h3>
+        <textarea rows="3" data-f="tailor_notes" placeholder="What should change? e.g. Software Engineer framing; hide dates; lead with Azure">${esc(j.tailor_notes)}</textarea>
         <div class="row" style="margin-top:6px"><button class="small" data-act="retailor">Re-tailor with these notes</button></div>
         <h3>Message to the hiring manager</h3>
         <textarea rows="6" data-f="outreach" placeholder="Drafted after you apply">${esc(j.outreach)}</textarea>
@@ -287,7 +377,10 @@ async function renderReview(id) {
     </div>`;
   const set = async (body, msg) => { await api(`/jobs/${id}`, { method: "PATCH", body }); toast(msg); viewReview(id); };
   const on = (a, f) => { const b = $(`[data-act=${a}]`, pane); if (b) b.onclick = f; };
-  on("approve", () => set({ status: "ready" }, "Approved: ready for prefill"));
+  on("approve", () => {
+    if (!screening.length && !confirm("No screening answers were captured for this job yet. Approve for prefill anyway?")) return;
+    set({ status: "ready" }, "Approved: ready for prefill");
+  });
   on("unapprove", () => set({ status: "tailored" }, "Moved back to review"));
   on("applied", () => {
     const fu = new Date(Date.now() + 5 * 864e5).toISOString().slice(0, 10);
@@ -296,7 +389,7 @@ async function renderReview(id) {
   on("reject", () => set({ status: "skipped" }, "Removed from the queue"));
   on("retailor", async () => {
     await api(`/jobs/${id}/retailor`, { method: "POST", body: { tailor_notes: $("[data-f=tailor_notes]", pane).value } });
-    toast("Queued for re-tailoring on the next run"); viewReview();
+    toast("Queued for re-tailoring — ask Cursor to run Job Copilot"); viewReview();
   });
   $$("[data-f]", pane).forEach((t) => t.onchange = async () => {
     await api(`/jobs/${id}`, { method: "PATCH", body: { [t.dataset.f]: t.value } }); toast("Saved");
@@ -316,7 +409,7 @@ const COLUMNS = [
 async function viewTracker() {
   const jobs = await api("/jobs?status=" + COLUMNS.flatMap((c) => c[1]).join(",") + "&sort=score&limit=2000");
   const saved = jobs.filter((j) => ["new", "queued"].includes(j.status));
-  const savedShown = saved.filter((j) => j.status === "queued" || (j.eligibility === "apply" && (j.fit_score ?? 0) >= 60)).slice(0, 40);
+  const savedShown = saved.filter((j) => j.status === "queued" || (["apply", "unclear"].includes(j.eligibility) && (j.fit_score ?? 0) >= 55)).slice(0, 40);
   const today = new Date().toISOString().slice(0, 10);
   main().innerHTML = `<h1>Tracker</h1>
     <p class="sub">Drag a card to move it. Follow-up dates turn the card amber when due.
@@ -329,7 +422,7 @@ async function viewTracker() {
                draggable="true" data-id="${j.id}">
             <div class="row" style="justify-content:space-between"><span class="t-title">${esc(j.title)}</span>${scoreBadge(j.fit_score)}</div>
             <div class="t-co">${esc(j.company)}</div>
-            <div class="small faint">${esc(SCOPE_LABEL[j.scope] || j.scope)}${j.status === "queued" ? " · queued" : ""}${j.follow_up_date ? ` · follow up ${esc(j.follow_up_date)}` : ""}</div>
+            <div class="small faint">${esc(SCOPE_LABEL[j.scope] || j.scope)}${j.status === "queued" ? " · queued" : ""}${(j.status === "new" && (j.fit_score ?? 0) >= 55 && (j.fit_score ?? 0) < 70) ? " · recommend tailor" : ""}${j.follow_up_date ? ` · follow up ${esc(j.follow_up_date)}` : ""}</div>
           </div>`).join("")}</div></div>`;
     }).join("")}</div>`;
   $$(".kcard").forEach((c) => {
@@ -419,6 +512,7 @@ async function loadAnswers() {
 // ------------------------------------------------------------ searches
 const SOURCES = {
   linkedin: "LinkedIn", bayt: "Bayt", gulftalent: "GulfTalent", naukrigulf: "NaukriGulf", indeed: "Indeed",
+  wellfound: "Wellfound", myjobmag: "MyJobMag", jobslin: "Jobslin",
   workable: "Workable", smartrecruiters: "SmartRecruiters", remote_boards: "Remote job boards", watchlist: "Employer watchlist",
 };
 const MODES = [["onsite", "On-site"], ["hybrid", "Hybrid"], ["remote", "Remote"]];
@@ -674,6 +768,11 @@ async function viewSettings() {
         ${["found", "new", "skipped", "tailored"].map((k) => `<td class="num">${(r.stats || {})[k] ?? ""}</td>`).join("")}</tr>
         <tr hidden data-log="${r.id}"><td colspan="7"><pre class="log">${esc(r.log || "No log")}</pre></td></tr>`).join("")}
     </tbody></table>` : `<div class="empty"><b>No runs yet</b>Press Run now in the bar above.</div>`}</div>
+    <h2>Clear job pipeline</h2>
+    <div class="card pad">
+      <p style="margin-top:0">Removes every job (saved, tailored, applied), run history, and application folders. Keeps master CVs, searches, watchlist, answer bank and settings.</p>
+      <div class="row"><button class="danger" id="b-clear-pipeline">Clear jobs and applications…</button></div>
+    </div>
     <h2>Backup and restore</h2>
     <div class="card pad">
       <p style="margin-top:0">One file with everything: jobs, answers, settings, master CVs, applications and Resume Matcher's data. Use it to move to another computer.</p>
@@ -700,6 +799,16 @@ async function viewSettings() {
     await api("/settings", { method: "PUT", body: { standard_sentences: sent } }); toast("Saved");
   });
   $$("[data-run]").forEach((tr) => tr.onclick = () => { const l = $(`[data-log="${tr.dataset.run}"]`); l.hidden = !l.hidden; });
+  $("#b-clear-pipeline").onclick = async () => {
+    if (!confirm("Clear all jobs, tailored/applied applications, and run history?\n\nMasters, searches and answers stay.")) return;
+    if (!confirm("Last check: this cannot be undone unless you have a backup.")) return;
+    try {
+      const r = await api("/pipeline/clear", { method: "POST", body: { confirm: "clear", wipe_folders: true } });
+      toast(`Cleared ${r.jobs_deleted} jobs, ${r.runs_deleted} runs, ${r.folders_deleted} folders`);
+      refreshSide();
+      viewSettings();
+    } catch { /* toasted */ }
+  };
   $("#b-make").onclick = async (e) => {
     e.target.disabled = true; e.target.textContent = "Backing up…";
     try { const b = await api("/backups", { method: "POST" }); toast(`Saved ${b.name}`); } finally { viewSettings(); }
@@ -750,34 +859,79 @@ async function pollRun() {
     bar.innerHTML = `<span class="dot"></span><b>Restoring a backup</b><span>${esc(h.restore.messages.slice(-1)[0] || "")}</span>`;
     runTimer = setTimeout(pollRun, 3000); return;
   }
-  if (h && h.running) {
+  // Live progress from Claude Code process OR a Cursor/MCP run recorded in the dashboard.
+  if ((h && h.running) || sum.current_run) {
     bar.classList.add("live");
     const step = sum.current_run && sum.current_run.step;
-    bar.innerHTML = `<span class="dot"></span><b>Run in progress</b><span>${esc(step || "Starting Claude…")}</span>
-      <span class="faint">started ${ago(h.started)}</span><span class="grow"></span><button class="small" id="run-stop">Stop</button>`;
-    $("#run-stop").onclick = async () => { if (confirm("Stop this run? Anything already saved stays.")) { await helper("/stop", {}); pollRun(); } };
+    const viaCursor = !(h && h.running) && sum.current_run;
+    bar.innerHTML = `<span class="dot"></span><b>Run in progress</b><span>${esc(step || (viaCursor ? "Cursor is running…" : "Starting…"))}</span>
+      <span class="faint">started ${ago((h && h.started) || (sum.current_run && sum.current_run.started_at))}</span>
+      <span class="grow"></span>${h && h.running ? `<button class="small" id="run-stop">Stop</button>` : ""}`;
+    const stop = $("#run-stop");
+    if (stop) stop.onclick = async () => { if (confirm("Stop this run? Anything already saved stays.")) { await helper("/stop", {}); pollRun(); } };
+    runTimer = setTimeout(pollRun, 5000);
+    return;
+  }
+  if (h && h.cursor_pending) {
+    bar.classList.add("nudge");
+    bar.innerHTML = `<span class="dot"></span><b>Waiting for Cursor</b>
+      <span>In Cursor chat, say: <b>Run the Job Copilot now</b></span>
+      <span class="grow"></span><button class="small" id="run-cancel">Cancel</button>`;
+    $("#run-cancel").onclick = async () => { await helper("/stop", {}); pollRun(); };
     runTimer = setTimeout(pollRun, 5000);
     return;
   }
   const sched = h && h.schedule && h.schedule.enabled ? ` · scheduled ${h.schedule.times.join(" and ")}` : "";
   const failed = h && h.last_exit && h.last_exit !== 0 ? ` · last run stopped early (see Settings → Runs)` : "";
+  const lookbackChips = `
+    <span class="small muted">Search:</span>
+    <span class="lookback" id="lookback-chips">
+      ${[[2, "2 days"], [7, "Week"], [30, "Month"]].map(([d, label]) =>
+        `<button type="button" class="chip-btn" data-days="${d}">${label}</button>`).join("")}
+    </span>`;
   if (!h) {
     bar.innerHTML = `<span class="dot"></span><span>${last ? `Last run ${ago(last.started_at)}` : "No runs yet"}.</span>
-      <span class="grow"></span><span class="small">Run now needs the helper: start Job Copilot with <b>Start Job Copilot</b> or <code>./jc start</code>, or ask Claude “run the job copilot”.</span>`;
-  } else if (!h.claude_installed) {
-    bar.innerHTML = `<span class="dot"></span><span>Run now needs Claude Code on this computer (README, step 4).</span>`;
+      <span class="grow"></span><span class="small">Run now needs the helper: start Job Copilot with <b>Start Job Copilot</b> or <code>./jc start</code>.</span>`;
   } else {
+    const via = h.claude_installed ? "" : " · via Cursor";
     if (hours > 12) bar.classList.add("nudge");
-    bar.innerHTML = `<span class="dot"></span><span>${last ? `Last run ${ago(last.started_at)}` : "No runs yet"}${sched}${failed}</span>
+    bar.innerHTML = `<span class="dot"></span><span>${last ? `Last run ${ago(last.started_at)}` : "No runs yet"}${sched}${failed}${via}</span>
+      ${lookbackChips}
       ${hours > 12 ? `<b>${last ? "It's been a while: run now?" : "Ready for your first run?"}</b>` : ""}
       <span class="grow"></span><button class="primary small" id="run-now">Run now</button>`;
+    wireLookbackChips();
     $("#run-now").onclick = async () => {
       const r = await helper("/run", { kind: "manual" });
-      if (!r.ok) { toast(r.error); return; }
-      toast("Run started"); pollRun();
+      if (!r.ok) { toast(r.error, true); return; }
+      if (r.mode === "cursor") {
+        try { await navigator.clipboard.writeText(r.prompt || "Run the Job Copilot now"); } catch {}
+        toast("Ask Cursor in chat: Run the Job Copilot now (prompt copied)");
+      } else {
+        toast("Run started");
+      }
+      pollRun();
     };
   }
   runTimer = setTimeout(pollRun, 30000);
+}
+
+async function wireLookbackChips() {
+  let current = 7;
+  try {
+    const s = await api("/settings");
+    current = Number(s.run_lookback_days || s.first_run_lookback_days || 7);
+  } catch {}
+  $$("#lookback-chips .chip-btn").forEach((btn) => {
+    const d = Number(btn.dataset.days);
+    btn.classList.toggle("on", d === current);
+    btn.onclick = async () => {
+      try {
+        await api("/settings", { method: "PUT", body: { run_lookback_days: d, first_run_lookback_days: d } });
+        $$("#lookback-chips .chip-btn").forEach((b) => b.classList.toggle("on", Number(b.dataset.days) === d));
+        toast(`Search lookback: ${d === 2 ? "2 days" : d === 7 ? "past week" : "past month"}`);
+      } catch { /* toasted */ }
+    };
+  });
 }
 
 // ------------------------------------------------------------ boot

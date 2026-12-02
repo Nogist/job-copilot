@@ -15,6 +15,7 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 
 from . import db
+from . import rm_improve
 
 INSTRUCTIONS = """Job Copilot stores the job search; you do the thinking. The full run playbook is
 RUN.md in the job-copilot repository (get_run_context returns it as 'playbook'). Summary:
@@ -22,17 +23,21 @@ RUN.md in the job-copilot repository (get_run_context returns it as 'playbook').
    watchlist, masters (import any waiting_import first), the 'since' cut-off and the daily cap left.
    Call start_run, keep the run_id, and call report_progress at each step.
 2. Search every enabled source for postings since the cut-off (Apify actors for LinkedIn, Bayt,
-   GulfTalent, NaukriGulf; Firecrawl for Indeed, Workable, SmartRecruiters, company ATS boards and
-   watchlist career pages). Send results in batches to add_jobs; duplicates merge automatically.
+   GulfTalent, NaukriGulf; Firecrawl for Indeed, Workable, SmartRecruiters, company ATS boards,
+   Wellfound, MyJobMag, Jobslin, and watchlist career pages). Send results in batches to add_jobs;
+   duplicates merge automatically.
 3. list_jobs(unscored=True), read each posting, then score_job: eligibility (apply / unclear /
    skip with a reason), fit 0-100, the master CV to use, and a one-line rationale.
-4. get_tailor_queue, then for each job: prepare_job_folder, tailor in Resume Matcher (add_job,
-   tailor_and_verify from the master's rm_resume_id, export_resume_pdf to the container path,
-   set_cover_letter), render_cover_letter_pdf, then save_tailoring.
+4. get_tailor_queue, then for each job use Resume Matcher **agent mode** (default): prepare_job_folder,
+   get_resume(master.rm_resume_id), add_job with JD+keywords, rewrite resume_data for the JD
+   (summary, bullet emphasis, skills order — same quality as a good RM UI tailor; keep all facts),
+   tailor_and_verify, export_resume_pdf, cover + screening, save_tailoring. Do not paste the master
+   unchanged. tailor_with_resume_matcher (Anthropic /improve) only if rm_llm.ok and the owner asks.
 5. finish_run with counts and a short log.
-Rules: never invent facts; facts of record (employers, titles, dates, certifications, contact
-details) never change; answers come from list_answers and new questions are saved with
-save_answer(status='needs_review'). Never submit an application: the user presses submit."""
+Rules: never invent facts or tenure (“X years”); experience newest-first; DevOps/SRE clear date
+fields; full-stack postings use Software Engineer framing not Frontend-only; facts of record
+(employers, role titles at employers, certifications, contact) never change; screening must
+appear on Review before approve. Never submit an application: the user presses submit."""
 
 mcp = FastMCP("job-copilot", instructions=INSTRUCTIONS)
 
@@ -53,14 +58,27 @@ def get_run_context() -> dict:
     s = db.get_settings(con)
     last_ok = con.execute(
         "SELECT started_at FROM runs WHERE status='done' ORDER BY id DESC LIMIT 1").fetchone()
-    if last_ok:
+    lookback = s.get("run_lookback_days")
+    try:
+        lookback = int(lookback) if lookback not in (None, "", 0, "0") else None
+    except (TypeError, ValueError):
+        lookback = None
+    if lookback and lookback > 0:
+        since = datetime.now(timezone.utc) - timedelta(days=lookback)
+        lookback_mode = f"last_{lookback}_days"
+    elif last_ok:
         since = (datetime.fromisoformat(last_ok[0]) - timedelta(hours=2))
+        lookback_mode = "since_last_run"
     else:
         since = datetime.now(timezone.utc) - timedelta(days=int(s["first_run_lookback_days"]))
+        lookback_mode = "first_run"
     done_today = db.tailored_today(con)
+    rm_llm = rm_improve.llm_status(s)
     return {
         "settings": s,
+        "rm_llm": rm_llm,
         "since": since.replace(microsecond=0).isoformat(),
+        "lookback_mode": lookback_mode,
         "first_run": last_ok is None,
         "tailored_today": done_today,
         "cap_remaining": max(0, int(s["daily_cap"]) - done_today),
@@ -216,6 +234,111 @@ def get_tailor_queue() -> dict:
            ORDER BY COALESCE(location_priority, 9), fit_score DESC, COALESCE(posted_at, found_at) DESC
            LIMIT ?""", (int(s["fit_threshold"]), remaining)))
     return {"cap_remaining": remaining, "queued_by_user": queued, "automatic": auto}
+
+
+@mcp.tool()
+def tailor_with_resume_matcher(job_id: int, prompt_id: str = "heavy") -> dict:
+    """Tailor one Job Copilot job through Resume Matcher's Anthropic improve pipeline
+    (keyword extract → diffs → refine → writing loop). Requires rm_llm.ok from get_run_context.
+    Creates the job folder, uploads the JD, runs /resumes/improve, applies owner post-rules
+    (DevOps date-less, Software Engineer framing), writes the CV PDF, and returns fields for
+    save_tailoring. You still build screening answers and call save_tailoring afterward."""
+    con = _con()
+    s = db.get_settings(con)
+    status = rm_improve.llm_status(s)
+    if not status.get("ok"):
+        raise RuntimeError(
+            status.get("error")
+            or "Resume Matcher LLM not configured. Set LLM_PROVIDER=anthropic and LLM_API_KEY in .env"
+        )
+    j = db.get_job(con, job_id)
+    if not j:
+        raise ValueError(f"No job {job_id}")
+    master = None
+    if j.get("master_id"):
+        master = db.row(con.execute("SELECT * FROM masters WHERE id=?", (j["master_id"],)).fetchone())
+    if not master or not master.get("rm_resume_id"):
+        raise ValueError("Job has no master with rm_resume_id — score_job / assign a master first")
+    desc = (j.get("description") or "").strip()
+    if len(desc) < 40:
+        raise ValueError("Job description is too short to tailor — refresh the posting text first")
+
+    info = prepare_job_folder(job_id)
+    rm_improve.ensure_features(s)
+    rm_job_id = rm_improve.upload_job(s, desc, resume_id=master["rm_resume_id"])
+    improved = rm_improve.improve_resume(
+        s,
+        resume_id=master["rm_resume_id"],
+        job_id=rm_job_id,
+        prompt_id=prompt_id or "heavy",
+        max_pages=int(s.get("page_target") or 2),
+        template=s.get("cv_template") or "swiss-single",
+        font_size=int(s.get("cv_font_size") or 2),
+        page_size=s.get("page_size") or "A4",
+    )
+    data = improved.get("data") or improved
+    tailored_id = data.get("resume_id")
+    if not tailored_id:
+        raise RuntimeError(f"RM improve returned no resume_id: {str(improved)[:400]}")
+
+    post = rm_improve.apply_post_rules(
+        s,
+        tailored_id=tailored_id,
+        job_title=j.get("title") or "",
+        master_track=master.get("track") or "",
+        master_label=master.get("label") or "",
+    )
+
+    cover = (data.get("cover_letter") or "").strip()
+    outreach = (data.get("outreach_message") or "").strip()
+    if not cover and s.get("cover_letter_enabled"):
+        try:
+            cover = (rm_improve.generate_cover_letter(s, tailored_id) or "").strip()
+        except Exception as e:
+            cover = ""
+            post = {**post, "cover_error": str(e)[:200]}
+    if cover:
+        try:
+            rm_improve.set_cover_letter(s, tailored_id, cover)
+        except Exception:
+            pass
+
+    pdf = rm_improve.download_pdf(
+        s,
+        tailored_id,
+        template=s.get("cv_template") or "swiss-single",
+        font_size=int(s.get("cv_font_size") or 2),
+        page_size=s.get("page_size") or "A4",
+    )
+    cv_path = db.APPLICATIONS / info["folder"] / info["cv_file"]
+    cv_path.write_bytes(pdf)
+
+    preview = data.get("resume_preview") or {}
+    if hasattr(preview, "model_dump"):
+        preview = preview.model_dump()
+    summary = ""
+    title = ""
+    if isinstance(preview, dict):
+        summary = (preview.get("summary") or "")[:300]
+        title = ((preview.get("personalInfo") or {}).get("title") or "")
+
+    return {
+        "job_id": job_id,
+        "rm_job_id": rm_job_id,
+        "rm_resume_id": tailored_id,
+        "cv_file": info["cv_file"],
+        "cover_file": info["cover_file"],
+        "folder": info["folder"],
+        "cover_letter": cover,
+        "outreach": outreach,
+        "ats_score": data.get("ats_score"),
+        "warnings": data.get("warnings") or [],
+        "post_rules": post,
+        "summary_preview": summary,
+        "title_preview": title or post.get("title") or "",
+        "rm_llm": status,
+        "bytes": len(pdf),
+    }
 
 
 @mcp.tool()

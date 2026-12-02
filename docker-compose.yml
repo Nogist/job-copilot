@@ -32,7 +32,13 @@ services:
     ports:
       - "127.0.0.1:${RM_PORT:-3100}:3000"
     environment:
-      LLM_PROVIDER: agent
+      # Prefer Anthropic improve pipeline for Job Copilot quality.
+      # Set LLM_API_KEY in .env (never commit it). Fall back: LLM_PROVIDER=agent
+      LLM_PROVIDER: ${LLM_PROVIDER:-anthropic}
+      LLM_MODEL: ${LLM_MODEL:-claude-sonnet-5}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      # Allow calls from the job-copilot container hostname
+      ALLOWED_HOSTS: localhost,127.0.0.1,resume-matcher
     volumes:
       - resume-data:/app/backend/data
       - ${JC_DATA_DIR}/applications:/work

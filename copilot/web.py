@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import backup as bk
 from . import db
+from . import url_job
 
 RM_DATA = Path(os.environ.get("JC_RM_DATA", "/rm-data"))
 HOST_DATA_DIR = os.environ.get("JC_HOST_DATA_DIR", str(db.DATA_ROOT))
@@ -280,6 +281,64 @@ def list_jobs(
         sql += " WHERE " + " AND ".join(where)
     sql += f" ORDER BY {SORTS.get(sort, SORTS['score'])} LIMIT ?"
     return db.rows(con().execute(sql, (*args, limit)))
+
+
+@app.post("/api/jobs/preview-url")
+def preview_job_url(body: dict = Body(...)):
+    """Look up a pasted job link and return a short summary for the UI."""
+    try:
+        return url_job.preview_url(body.get("url") or "")
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.post("/api/jobs/from-url")
+def add_job_from_url(body: dict = Body(...)):
+    """Add a job from a URL (after preview). Toast-friendly ok/error."""
+    url = (body.get("url") or "").strip()
+    title = (body.get("title") or "").strip()
+    company = (body.get("company") or "").strip()
+    if not url or not title or not company:
+        raise HTTPException(400, "Need a URL, title and company — not added")
+    try:
+        preview = url_job.preview_url(url)
+    except ValueError:
+        preview = {
+            "url": url,
+            "title": title,
+            "company": company,
+            "location": body.get("location") or "",
+            "description": body.get("description") or "",
+            "source": url_job.source_for_url(url),
+        }
+    job = {
+        "title": title or preview["title"],
+        "company": company or preview["company"],
+        "location": (body.get("location") or preview.get("location") or "").strip(),
+        "country": (body.get("country") or "").strip(),
+        "scope": body.get("scope") or "Remote",
+        "work_mode": body.get("work_mode") or "",
+        "url": preview.get("url") or url,
+        "apply_url": preview.get("url") or url,
+        "source": body.get("source") or preview.get("source") or "manual",
+        "description": (body.get("description") or preview.get("description") or "").strip(),
+        "posted_at": body.get("posted_at"),
+    }
+    c = con()
+    result = db.add_job(c, job, run_id=None)
+    return {
+        "ok": True,
+        "job": result,
+        "message": f"Added · {result.get('title')} at {result.get('company')}",
+    }
+
+
+@app.post("/api/pipeline/clear")
+def clear_pipeline(body: dict = Body(default={})):
+    """Wipe jobs, runs and application folders. Keeps masters, searches, answers, settings."""
+    if (body.get("confirm") or "").strip().lower() != "clear":
+        raise HTTPException(400, 'Type confirm: "clear" to wipe jobs and applications')
+    return db.clear_pipeline(con(), wipe_application_folders=bool(body.get("wipe_folders", True)))
 
 
 @app.get("/api/jobs/{job_id}")

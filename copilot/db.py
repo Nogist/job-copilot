@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -175,6 +176,8 @@ DEFAULT_SETTINGS = {
     "schedule_enabled": False,
     "timezone": "Asia/Qatar",
     "first_run_lookback_days": 7,
+    # When set (2 / 7 / 30), every run uses this lookback instead of “since last successful run”.
+    "run_lookback_days": 7,
     # Filters
     "gulf_min_salary_qar_month": None,
     "remote_min_salary_usd_year": None,
@@ -443,6 +446,31 @@ def job_folder_name(job: dict) -> str:
     date = (job.get("found_at") or now())[:10]
     clean = lambda s: re.sub(r"[^\w\s&.,()+-]", "", s).strip()[:60]
     return f"{date} {clean(job['company'])} - {clean(job['title'])}"
+
+
+def clear_pipeline(con, *, wipe_application_folders: bool = True) -> dict:
+    """Remove jobs, run history and tailored application folders.
+
+    Keeps masters, searches, watchlist, answers and settings.
+    """
+    job_n = con.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+    run_n = con.execute("SELECT COUNT(*) FROM runs").fetchone()[0]
+    con.execute("DELETE FROM job_events")
+    con.execute("DELETE FROM jobs")
+    con.execute("DELETE FROM runs")
+    con.commit()
+    folders = 0
+    if wipe_application_folders and APPLICATIONS.exists():
+        for p in APPLICATIONS.iterdir():
+            # Keep helper scripts/logs that start with underscore; wipe job folders.
+            if p.name.startswith("_") or p.name.startswith("."):
+                continue
+            if p.is_dir():
+                shutil.rmtree(p, ignore_errors=True)
+                folders += 1
+            elif p.suffix.lower() in {".pdf", ".md", ".txt"}:
+                p.unlink(missing_ok=True)
+    return {"jobs_deleted": job_n, "runs_deleted": run_n, "folders_deleted": folders}
 
 
 # --------------------------------------------------------------- seeding
