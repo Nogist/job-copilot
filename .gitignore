@@ -1,4 +1,5 @@
 # Your settings and data never go into git.
+.env
 data/
 copilot-data/
 applications/
